@@ -1,0 +1,149 @@
+---
+title: "Title"
+subtitle: "Subtitle"
+author: "Lindsay Caruso, Ali Coldiron, Soren Snyder, and Bea Woodbury"
+format:
+  revealjs:
+    theme: solarized
+    slide-number: true
+    embed-resources: true
+---
+
+<!-- ========================================== -->
+<!-- SECTION #: Optimization/Convergence (Ali)  -->
+<!-- ========================================== -->
+
+## Optimization and Convergence Diagnostics
+
+- The model is fit by MCMC
+- **Convergence diagnostics:** did the model settle down?
+- **Optimization:** revising the model to report more accurate results
+
+*Model recap:* chance of a conservative vote = case effect + justice lean + party effect in that term.
+
+::: notes
+My job was to check whether the model's answers can be trusted. The model can't be solved with a formula, so a computer guesses millions of times and keeps track of which values fit the data. Diagnostics tell us whether that guessing settled down. Optimization is what we changed to fix the problems, and what it cost. Quick reminder of the model: each vote depends on the case, the justice, and the party effect in that term.
+:::
+
+## Optimization/Convergence Process
+
+- Four chains start at different random places and explore
+- **Rhat:** do the chains agree? Near 1.00 is good; above 1.05 is a problem
+- **ESS:** how many independent draws did we get? We want hundreds or more
+- **Plots:** trace, rank, autocorrelation, and pairs plots show *why* results are or are not optimal
+
+::: notes
+Rhat measures the chains' agreement, comparing how much the chains differ from each other to how much each one moves on its own. ESS counts how many truly independent guesses we got, because consecutive guesses are correlated and count for less. The plots tell us why a number is good or bad, not just that it is.
+:::
+
+## Original model diagnostics
+
+| Max Rhat | Min ESS |
+|----------|---------|
+| 1.64     | 33      |
+
+Targets: Rhat below 1.05 (ideally 1.01), ESS above 400.
+
+::: notes
+Our first run was clearly bad. The worst Rhat was 1.64, so chains disagreed a lot, and the smallest ESS was 33, where we want hundreds. This is the starting point for everything else.
+:::
+
+## Causes
+
+1.  **`sd.a` jammed against its prior ceiling**
+    - Prior `dunif(0, 3)`: the trace sat between 2.94 and 3.00
+2.  **`b` and `gamma` not separately identified**
+    - Raise every `gamma` and lower the justice baselines to match, and predictions are identical
+    - Chains slide along that trade-off (a "ridge") and end up at different levels
+
+::: notes
+Problem one: we had told the model that the spread of case effects couldn't exceed 3, and the data wanted more, so it piled up against that wall. Problem two is the main one. A justice's vote depends on their personal lean plus the party effect. You can raise the party effect and lower the justices' baselines by the same amount and get exactly the same predictions, so the data can't tell those apart. The chains slide back and forth along that trade-off and end up in different places. That's called an identification problem. The evidence was the Geweke scores drifting in opposite directions for the two party groups, and the rank plots showing chains at different levels. The pairs plot showed no funnel for the random walk, so that wasn't the problem.
+:::
+
+## Fix 1: widen the `sd.a` prior
+
+![](output/trace_sd_v2b.png){fig-align="center"}
+
+`sd.a` now settles near 3.2 and mixes well (Rhat 1.001).
+
+::: notes
+We replaced the hard ceiling with a half-normal prior. Now `sd.a` settles near 3.2 and is healthy, with Rhat 1.001. This matters substantively too: case-level variation is large on the logit scale. But this fix alone did not fix overall convergence, because the raw justice values were still bad. That told us the main problem was identification.
+:::
+
+## Fix 2: look at what is identified
+
+Raw `b` wanders along the ridge:
+
+![](output/trace_b_raw.png){fig-align="center"}
+
+::: notes
+Here are two raw justice baselines. The chains drift slowly and don't overlap for long stretches. That slow drifting is the ridge.
+:::
+
+## Re-centered `b` converges
+
+Each justice relative to their party's average:
+
+![](output/trace_b_centered.png){fig-align="center"}
+
+::: notes
+Same justices, but now measured relative to their party's average. The trade-off cancels out, and we see all four chains overlapping. The model was fine; the problem was just that the raw levels can't be pinned down, while the re-centered quantities can.
+:::
+
+## Party effect convergence
+
+::: {layout-ncol="2"}
+![Raw gamma](output/trace_gamma_raw.png)
+
+![Gamma relative to term 1](output/trace_gamma_rel.png)
+:::
+
+::: notes
+Same story for the party effect. On the left, the raw value in a given term wanders. On the right, measured relative to term 1, the chains agree. So the change in the party effect over time is well estimated, even though its absolute level is not.
+:::
+
+## Results
+
+| Version                             | Max Rhat  | Min ESS |
+|-------------------------------------|-----------|---------|
+| Original, raw                       | 1.64      | 33      |
+| Half-normal `sd.a`, raw             | 1.58      | 17      |
+| Identified quantities, short run    | 1.049     | 224     |
+| **Identified quantities, long run** | **1.038** | **589** |
+
+Below the traditional 1.05 cutoff, above the stricter 1.01 target.
+
+::: notes
+Widening the prior barely moved the raw numbers, which is how we knew identification was the issue. Re-centering dropped Rhat from 1.64 to 1.049 with ESS 224. A longer run brought it to 1.038 and ESS 589. That's under the traditional 1.05 cutoff and ESS is above 400, but it's above the stricter 1.01 target, so it is acceptable for descriptive results, not perfect.
+:::
+
+## Optimization vs speed
+
+- Centering `b` within party **inside** JAGS was about **100 times slower**
+  - 6,610 s versus 68 s for 200 iterations x 4 chains
+- Instead, the correction was applied to the **posterior draws**
+- If needed later: refit in Stan, which handles this structure quickly
+
+::: notes
+Our first idea was to build the fix into the model: center the justice effects within party, and rewrite the case effects and party effect in a different form. In JAGS that made each iteration about 100 times slower, 6,610 seconds versus 68 for the same short test, which would have meant days. Our best explanation is that the within-party average links every justice in a party together, so every update recomputes the likelihood over tens of thousands of votes. So we applied the same correction to the saved draws afterward. Using Stan would be the way to fit it directly without it taking as much time (time that we didn't have).
+:::
+
+## What this means for the results
+
+- **Report:** change in the party effect since term 1, justice deviations from their party average, era contrasts
+- **Do not report:** raw `gamma` and `b` levels, which are not identified
+- The *level* of the party effect is confounded with the average gap between parties; only *changes* are identified
+
+::: notes
+Because each justice has their own free baseline, the average difference between the parties and the level of the party effect can't be separated. So we can say how the party effect has changed over time, and compare eras, but we shouldn't claim a specific level of the party effect from this model.
+:::
+
+## Takeaways
+
+- The original model did not converge, and the diagnostics located the cause
+- One prior change fixed `sd.a` and re-centering fixed the rest
+- Identified quantities now converge acceptably (Rhat 1.038, ESS 589)
+
+::: notes
+The first run didn't converge, and the diagnostics told us exactly why. One prior change fixed one parameter, and re-centering handled the identification problem. The quantities we should report converge acceptably.
+:::
