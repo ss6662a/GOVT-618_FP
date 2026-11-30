@@ -8,7 +8,7 @@ library(knitr)
 
 # data from Penn State: https://scdb.la.psu.edu/data/2026-release-01/
 
-SC_data <- read.csv("SCDB_2026_01_justiceCentered_Citation.csv_/SCDB_2026_01_justiceCentered_Citation.csv")
+SC_data <- read.csv("data/raw/SCDB_justice.csv")
 
 
 
