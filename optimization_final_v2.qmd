@@ -1,0 +1,573 @@
+---
+title: "Optimization and Convergence Diagnostics"
+format: typst
+execute:
+  warning: false
+  message: false
+---
+
+# Overview
+
+This document fits a Bayesian logistic model of justice votes in JAGS and checks whether the MCMC chains converged. Slow fits are cached in `output/` as `.rds` files, so the first render is slow (the longest run takes about an hour) and later renders are fast. Delete an `.rds` to force a refit.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(rjags)
+library(coda)
+library(bayesplot)
+library(knitr)
+
+dir.create("output", showWarnings = FALSE)
+```
+
+# Data
+
+```{r}
+#| label: data-load
+jus_raw <- read_csv("data/raw/SCDB_justice.csv")
+
+# Share of votes dropped for missing direction, by issue area
+# (TODO: handle missing direction more carefully than dropping it)
+drop_by_issue <- jus_raw %>%
+  filter(decisionType %in% c(1, 2, 6, 7)) %>%
+  group_by(issueArea) %>%
+  summarise(n_votes = n(), pct_dropped = mean(!direction %in% c(1, 2)))
+```
+
+```{r}
+#| label: party-lookup
+# Appointing president's party, external to SCDB.
+# +0.5 = Republican appointer, -0.5 = Democratic appointer.
+# Keyed on codebook justice IDs.
+party_lookup <- tribble(
+  ~justice, ~R,
+  78, -0.5,  # HLBlack (FDR)
+  79, -0.5,  # SFReed
+  80, -0.5,  # FFrankfurter
+  81, -0.5,  # WODouglas
+  82, -0.5,  # FMurphy
+  84, -0.5,  # RHJackson
+  85, -0.5,  # WBRutledge
+  86, -0.5,  # HHBurton (Truman appointed him, though Burton was a Republican)
+  87, -0.5,  # FMVinson
+  88, -0.5,  # TCClark
+  89, -0.5,  # SMinton
+  90,  0.5,  # EWarren (Eisenhower)
+  91,  0.5,  # JHarlan2
+  92,  0.5,  # WJBrennan
+  93,  0.5,  # CEWhittaker
+  94,  0.5,  # PStewart
+  95, -0.5,  # BRWhite (Kennedy)
+  96, -0.5,  # AJGoldberg
+  97, -0.5,  # AFortas (LBJ)
+  98, -0.5,  # TMarshall
+  99,  0.5,  # WEBurger (Nixon)
+  100, 0.5,  # HABlackmun
+  101, 0.5,  # LFPowell
+  102, 0.5,  # WHRehnquist
+  103, 0.5,  # JPStevens (Ford)
+  104, 0.5,  # SDOConnor (Reagan)
+  105, 0.5,  # AScalia
+  106, 0.5,  # AMKennedy
+  107, 0.5,  # DHSouter (GHW Bush)
+  108, 0.5,  # CThomas
+  109, -0.5, # RBGinsburg (Clinton)
+  110, -0.5, # SGBreyer
+  111, 0.5,  # JGRoberts (GW Bush)
+  112, 0.5,  # SAAlito
+  113, -0.5, # SSotomayor (Obama)
+  114, -0.5, # EKagan
+  115, 0.5,  # NMGorsuch (Trump)
+  116, 0.5,  # BMKavanaugh
+  117, 0.5,  # ACBarrett
+  118, -0.5  # KBJackson (Biden)
+)
+
+# Collapse the 311 party codes (varParties) into a few groups
+# (TODO: check against codebook)
+party_grp <- function(x) {
+  case_when(
+    x %in% c(1, 14, 22, 23, 27) | between(x, 301, 422)       ~ "federal_gov",
+    x %in% c(2:7, 15:21, 25, 26, 28)                         ~ "state_local_gov",
+    x %in% c(100, 110, 126, 213, 215, 217)                   ~ "criminal",
+    x %in% c(101, 103, 104, 113, 114, 119, 120, 122, 128, 133, 143, 147, 148,
+             151, 158, 171, 176, 184, 185, 189, 191, 198, 205, 209, 219, 220,
+             231, 238, 245)                                  ~ "business",
+    TRUE                                                     ~ "other_private"
+  )
+}
+```
+
+```{r}
+#| label: data-clean
+jus <- jus_raw %>%
+  arrange(voteId) %>%
+  filter(decisionType %in% c(1, 2, 6, 7),  # drops decrees (4), ties (5), seriatim (8)
+         direction %in% c(1, 2),           # codable direction; also drops non-participants
+         !is.na(issueArea)                 # TODO: handle missing issue area better
+  ) %>%
+  mutate(
+    jdir = as.integer(direction == 1),     # outcome: 1 = conservative vote, 0 = liberal
+    cdir = as.integer(decisionDirection == 1),  # diagnostics only; too correlated with jdir
+    unanimous = as.integer(minVotes == 0),
+    term_year = term,
+    term = as.integer(term - min(term) + 1L),   # numbered rather than year
+    case = as.integer(factor(caseId)),
+    just = as.integer(factor(justice)),
+    era = as.character(chief),
+
+    # case-level covariates
+    issue_area = factor(issueArea),
+    lc_dir = case_when(lcDispositionDirection == 1 ~ "con",
+                       lcDispositionDirection == 2 ~ "lib",
+                       TRUE ~ "unk"),
+    cert = case_when(certReason == 1 ~ "no_cert",
+                     certReason %in% 2:6 ~ "conflict",
+                     certReason %in% 7:9 ~ "confusion",
+                     certReason %in% 10:11 ~ "important_q",
+                     TRUE ~ "none_other"),
+    src = case_when(between(caseSource, 21, 32)  ~ "fed_appeals",
+                    caseSource %in% 300:302 ~ "state_court",
+                    between(caseSource, 41, 187) ~ "fed_district",
+                    TRUE ~ "other"),
+    lc_disagree = replace_na(as.integer(lcDisagreement), 0L),
+    pet_grp  = party_grp(petitioner),
+    resp_grp = party_grp(respondent)
+  ) %>%
+  select(jdir, cdir, unanimous, case, just, justice, justiceName, term, term_year, era,
+         issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp,
+         issueArea, issue, lawType, caseId, voteId, dateDecision, chief)
+```
+
+```{r}
+#| label: design-matrices
+# Case-level design matrix X (one row per case, ordered by case index)
+cases <- jus %>%
+  distinct(case, .keep_all = TRUE) %>%
+  arrange(case) %>%
+  mutate(across(c(lc_dir, cert, src, pet_grp, resp_grp), factor))
+
+X <- model.matrix(~ issue_area + lc_dir + cert + src + pet_grp + resp_grp + lc_disagree,
+                  data = cases)
+stopifnot(nrow(X) == max(jus$case), !anyNA(X), qr(X)$rank == ncol(X))
+
+# Justice-level partisanship vector R, ordered by the just index
+jlook <- jus %>% distinct(just, justice) %>% arrange(just) %>%
+  left_join(party_lookup, by = "justice")
+stopifnot(!anyNA(jlook$R))  # failure = a justice is missing from party_lookup
+
+# Term table for plotting gamma later
+term_tbl <- jus %>% group_by(term) %>%
+  summarise(term_year = first(term_year), era = first(era))
+
+# Party group per justice (used only to re-center draws after sampling)
+grp <- as.integer(factor(jlook$R))  # 1 = Democratic appointer, 2 = Republican appointer
+
+# Data list for JAGS
+dat <- list(
+  N = nrow(jus),
+  y = jus$jdir,
+  case = jus$case,
+  just = jus$just,
+  term = jus$term,
+  nCase = max(jus$case),
+  nJust = max(jus$just),
+  nTerm = max(jus$term),
+  R = jlook$R, X = X, K = ncol(X)
+)
+```
+
+# Models
+
+## Original model
+
+Case effects and justice effects are centered, `gamma` is a random walk over terms, and the prior on `sd.a` has a hard ceiling at 3.
+
+```{r}
+#| label: model-original
+jus_model <- "model {
+
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+
+  # Case effects (case details enter through X %*% beta)
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a[i] ~ dnorm(mu.a[i], tau.a)
+  }
+
+  # Justice baseline lean
+  for (j in 1:nJust) {
+    b[j] ~ dnorm(0, tau.b)
+  }
+
+  # Time-varying partisanship effect (random walk across terms)
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) {
+    gamma[t] ~ dnorm(gamma[t - 1], tau.gamma)
+  }
+
+  for (k in 1:K) {
+    beta[k] ~ dnorm(0, 0.4)
+  }
+  sd.a ~ dunif(0, 3)
+  sd.b ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.a <- pow(sd.a, -2)
+  tau.b <- pow(sd.b, -2)
+  tau.gamma <- pow(sd.gamma, -2)
+}"
+```
+
+## Model v2 (final): half-normal prior on `sd.a`
+
+Identical to the original except that `sd.a` gets a half-normal prior with no ceiling.
+
+```{r}
+#| label: model-v2
+jus_model_v2 <- "model {
+
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a[i] ~ dnorm(mu.a[i], tau.a)
+  }
+
+  for (j in 1:nJust) {
+    b[j] ~ dnorm(0, tau.b)
+  }
+
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) {
+    gamma[t] ~ dnorm(gamma[t - 1], tau.gamma)
+  }
+
+  for (k in 1:K) { beta[k] ~ dnorm(0, 0.4) }
+  sd.a     ~ dnorm(0, 0.11) T(0, )    # half-normal, no hard ceiling at 3
+  sd.b     ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.a     <- pow(sd.a, -2)
+  tau.b     <- pow(sd.b, -2)
+  tau.gamma <- pow(sd.gamma, -2)
+}"
+```
+
+## Model "new" (tried and abandoned for speed)
+
+This version non-centered `a` and `gamma` and centered `b` within party inside the model. It did not finish a usable run in JAGS: 200 iterations across 4 chains took about 6,610 CPU seconds, versus 68 seconds for v2. The within-party mean makes every `b[j]` depend on every other `b.raw` in the party, which forces JAGS to recompute the likelihood over tens of thousands of votes for each update. It is shown for the record and not run (`eval: false`).
+
+```{r}
+#| label: model-new
+#| eval: false
+jus_model_new <- "model {
+
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a.z[i] ~ dnorm(0, 1)
+    a[i] <- mu.a[i] + sd.a * a.z[i]
+  }
+
+  for (j in 1:nJust) {
+    b.raw[j] ~ dnorm(0, tau.b)
+  }
+  for (g in 1:2) {
+    b.mean[g] <- inprod(b.raw[], G[, g]) / sum(G[, g])
+  }
+  for (j in 1:nJust) {
+    b[j] <- b.raw[j] - b.mean[grp[j]]
+  }
+
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) {
+    gamma.z[t] ~ dnorm(0, 1)
+    gamma[t] <- gamma[t - 1] + sd.gamma * gamma.z[t]
+  }
+
+  for (k in 1:K) { beta[k] ~ dnorm(0, 0.4) }
+  sd.a     ~ dnorm(0, 0.11) T(0, )
+  sd.b     ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.b <- pow(sd.b, -2)
+}"
+# Needs dat$grp (length nJust) and dat$G (nJust x 2 indicator matrix)
+```
+
+# Helper functions
+
+```{r}
+#| label: helpers
+nChains <- 4
+monitor <- c("beta", "sd.a", "sd.b", "sd.gamma", "gamma", "b")
+
+# Different SD starting values per chain; set.seed makes the inits reproducible
+set.seed(618)
+inits <- lapply(1:nChains, function(i) list(
+  .RNG.name = "base::Wichmann-Hill",
+  .RNG.seed = 618 + i,
+  sd.a     = runif(1, 0.2, 1.5),
+  sd.b     = runif(1, 0.2, 1.5),
+  sd.gamma = runif(1, 0.05, 0.5)
+))
+
+# Fit a model, or load the saved draws if they already exist
+fit_or_load <- function(model, file, n.adapt, n.burn, n.iter, thin = 1) {
+  if (file.exists(file)) return(readRDS(file))
+  jm <- jags.model(textConnection(model), data = dat, inits = inits,
+                   n.chains = nChains, n.adapt = n.adapt)
+  update(jm, n.burn)
+  post <- coda.samples(jm, monitor, n.iter = n.iter, thin = thin)
+  saveRDS(post, file)
+  post
+}
+
+# Rhat and ESS for every parameter, plus the headline numbers
+conv_summary <- function(post) {
+  rhat <- gelman.diag(post, multivariate = FALSE)$psrf[, "Point est."]
+  ess  <- effectiveSize(post)
+  tbl  <- data.frame(parameter = names(rhat), rhat = rhat,
+                     ess = ess[names(rhat)], row.names = NULL)
+  list(table = tbl,
+       max_rhat = max(tbl$rhat, na.rm = TRUE),
+       min_ess  = min(tbl$ess))
+}
+
+# Remove the unidentified shift from the draws:
+#  - b_c: each justice's baseline relative to their party's average
+#  - gamma_rel: the party effect relative to term 1
+identified_draws <- function(post, grp) {
+  as.mcmc.list(lapply(post, function(ch) {
+    m <- as.matrix(ch)
+    g <- m[, grep("^gamma\\[", colnames(m))]
+    b <- m[, grep("^b\\[",     colnames(m))]
+
+    b_c <- b
+    for (k in unique(grp)) {
+      b_c[, grp == k] <- b[, grp == k] - rowMeans(b[, grp == k, drop = FALSE])
+    }
+    colnames(b_c) <- paste0("b_c[", seq_len(ncol(b)), "]")
+
+    g_rel <- g - g[, 1]
+    colnames(g_rel) <- paste0("gamma_rel[", seq_len(ncol(g)), "]")
+
+    mcmc(cbind(b_c, g_rel[, -1], m[, c("sd.a", "sd.b", "sd.gamma")]))
+  }))
+}
+```
+
+# Step 1: Original model
+
+Pilot run: 1,000 adaptation, 1,000 burn-in, 2,000 draws, 4 chains.
+
+```{r}
+#| label: fit-original
+post <- fit_or_load(jus_model, "output/post_original.rds",
+                    n.adapt = 1000, n.burn = 1000, n.iter = 2000)
+cs_orig <- conv_summary(post)
+write.csv(cs_orig$table, "output/diag_original.csv", row.names = FALSE)
+c(max_rhat = cs_orig$max_rhat, min_ess = cs_orig$min_ess)
+```
+
+Targets: max Rhat below 1.01 (below 1.05 is the older cutoff) and min ESS above 400.
+
+```{r}
+#| label: diag-original
+cs_orig$table %>% arrange(desc(rhat)) %>% head(10) %>% kable(digits = 2, caption = "Worst Rhat, original model")
+cs_orig$table %>% arrange(ess) %>% head(10) %>% kable(digits = 1, caption = "Lowest ESS, original model")
+
+mcmc_trace(post, pars = c("sd.a", "sd.b", "sd.gamma"))
+mcmc_rank_overlay(post, pars = c("sd.gamma", "beta[1]", "gamma[1]"))
+mcmc_acf(post, pars = c("sd.gamma", "sd.a"))
+mcmc_pairs(post, pars = c("sd.gamma", "gamma[10]", "gamma[11]"))  # funnel check
+autocorr.diag(post[, c("sd.a", "sd.b", "sd.gamma")])
+```
+
+(`geweke.diag(post)` prints several hundred lines and is best run interactively.)
+
+**Result: not converged** (max Rhat 1.64, min ESS 33). Two causes showed up:
+
+1.  **`sd.a` is pressed against its ceiling.** The trace sits between 2.94 and 3.00 because of `dunif(0, 3)`.
+2.  **`gamma` and `b` are not separately identified.** The likelihood only sees `b[j] + gamma[t] * R[j]`. Adding *c* to every `gamma[t]` and subtracting *c* times `R[j]` from `b[j]` gives identical predictions. The Geweke z-scores drift in opposite directions for the two party groups of `b`, and the rank plot for `gamma[1]` shows chains sitting at different levels. The pairs plot shows no funnel between `sd.gamma` and `gamma`, so the random walk itself is not the problem.
+
+# Step 2: Widen the `sd.a` prior (v2)
+
+```{r}
+#| label: fit-v2
+# Quick speed check on a tiny run (v2: about 68 s for 100 adapt + 100 iterations x 4 chains)
+# system.time({
+#   jm_t <- jags.model(textConnection(jus_model_v2), data = dat, inits = inits,
+#                      n.chains = nChains, n.adapt = 100)
+#   update(jm_t, 100)
+# })
+
+post_v2 <- fit_or_load(jus_model_v2, "output/post_v2.rds",
+                       n.adapt = 500, n.burn = 1000, n.iter = 3000)
+cs_v2 <- conv_summary(post_v2)
+write.csv(cs_v2$table, "output/diag_v2.csv", row.names = FALSE)
+c(max_rhat = cs_v2$max_rhat, min_ess = cs_v2$min_ess)
+
+cs_v2$table %>% arrange(desc(rhat)) %>% head(10) %>% kable(digits = 2, caption = "Worst Rhat, v2")
+cs_v2$table %>% filter(parameter %in% c("sd.a", "sd.b", "sd.gamma")) %>%
+  kable(digits = 3, caption = "Variance parameters, v2")
+mcmc_trace(post_v2, pars = c("sd.a", "sd.b", "sd.gamma"))
+```
+
+**Result:** `sd.a` now settles at about 3.2 and mixes well (Rhat 1.001, ESS about 1,200), so the ceiling was a real problem. Overall max Rhat barely moved (1.58), and every bad value is a raw `b[j]`. That isolates the `gamma`/`b` identification problem.
+
+# Step 3: Check the quantities that are identified
+
+Rather than constraining the model (which made JAGS about 100 times slower), the shift is removed from the draws. If these quantities converge, the model is fine and only the raw levels are ambiguous.
+
+```{r}
+#| label: identified-v2
+post_id <- identified_draws(post_v2, grp)
+cs_id <- conv_summary(post_id)
+c(max_rhat = cs_id$max_rhat, min_ess = cs_id$min_ess)
+```
+
+# Step 4: Longer run
+
+The remaining slowness is in the late-term `gamma_rel` values, which accumulate random-walk drift. Burn-in is 7,000, then 10,000 draws thinned by 5.
+
+```{r}
+#| label: fit-v2b
+post_v2b <- fit_or_load(jus_model_v2, "output/post_v2b.rds",
+                        n.adapt = 500, n.burn = 7000, n.iter = 10000, thin = 5)
+post_id_b <- identified_draws(post_v2b, grp)
+cs_id_b <- conv_summary(post_id_b)
+write.csv(cs_id_b$table, "output/diag_v2b_identified.csv", row.names = FALSE)
+
+c(max_rhat = cs_id_b$max_rhat, min_ess = cs_id_b$min_ess)
+cs_id_b$table %>% arrange(desc(rhat)) %>% head(10) %>%
+  kable(digits = 3, caption = "Worst Rhat, identified quantities, longer run")
+```
+
+Optional stricter check using rank-normalized split Rhat and tail ESS:
+
+```{r}
+#| label: rank-rhat
+if (requireNamespace("posterior", quietly = TRUE)) {
+  posterior::summarise_draws(posterior::as_draws(post_id_b),
+                             "rhat", "ess_bulk", "ess_tail") %>%
+    arrange(desc(rhat)) %>% head(10) %>% kable(digits = 3)
+}
+```
+
+# Updated diagnostic plots (longer run)
+
+These plots use the longer run (`post_v2b`) and its re-centered version (`post_id_b`). Each is also saved to `output/` so it can be committed.
+
+## SD parameters
+
+`sd.a` should now sit freely around 3.2 instead of pressing against 3.0.
+
+```{r}
+#| label: plot-sd-trace
+p_sd <- mcmc_trace(post_v2b, pars = c("sd.a", "sd.b", "sd.gamma"))
+p_sd
+ggsave("output/trace_sd_v2b.png", p_sd, width = 9, height = 4, dpi = 200)
+```
+
+## Before and after: raw versus re-centered `b`
+
+Raw `b` values wander along the ridge, so chains should sit at different levels. Re-centered `b_c` values should overlap.
+
+```{r}
+#| label: plot-b-before-after
+p_b_raw <- mcmc_trace(post_v2b, pars = c("b[17]", "b[32]")) +
+  ggtitle("Raw b: chains drift along the ridge")
+p_b_c <- mcmc_trace(post_id_b, pars = c("b_c[17]", "b_c[32]")) +
+  ggtitle("Re-centered b_c: chains overlap")
+
+p_b_raw
+p_b_c
+ggsave("output/trace_b_raw.png", p_b_raw, width = 9, height = 4, dpi = 200)
+ggsave("output/trace_b_centered.png", p_b_c, width = 9, height = 4, dpi = 200)
+```
+
+## Before and after: raw `gamma` versus `gamma` relative to term 1
+
+```{r}
+#| label: plot-gamma-before-after
+p_g_raw <- mcmc_trace(post_v2b, pars = c("gamma[40]", "gamma[70]")) +
+  ggtitle("Raw gamma: chains at different levels")
+p_g_rel <- mcmc_trace(post_id_b, pars = c("gamma_rel[40]", "gamma_rel[70]")) +
+  ggtitle("gamma relative to term 1: chains overlap")
+
+p_g_raw
+p_g_rel
+ggsave("output/trace_gamma_raw.png", p_g_raw, width = 9, height = 4, dpi = 200)
+ggsave("output/trace_gamma_rel.png", p_g_rel, width = 9, height = 4, dpi = 200)
+```
+
+## Rank plots on the identified quantities
+
+In the original run, `gamma[1]` showed chains piled at low or high ranks. Here the histograms should be flat and overlapping.
+
+```{r}
+#| label: plot-rank-identified
+p_rank <- mcmc_rank_overlay(post_id_b,
+                            pars = c("sd.gamma", "gamma_rel[40]", "gamma_rel[70]", "b_c[32]"))
+p_rank
+ggsave("output/rank_identified_v2b.png", p_rank, width = 9, height = 5, dpi = 200)
+```
+
+# Summary of results
+
+```{r}
+#| label: summary-table
+raw_v2b <- conv_summary(post_v2b)
+
+tibble(
+  Version = c("Original, raw `b` and `gamma`",
+              "v2 (half-normal `sd.a`), raw",
+              "v2, identified quantities (3,000 draws)",
+              "v2, identified quantities (longer run)"),
+  `Max Rhat` = c(cs_orig$max_rhat, cs_v2$max_rhat, cs_id$max_rhat, cs_id_b$max_rhat),
+  `Min ESS`  = c(cs_orig$min_ess,  cs_v2$min_ess,  cs_id$min_ess,  cs_id_b$min_ess)
+) %>% kable(digits = c(NA, 3, 0))
+```
+
+**Interpretation.** The original model did not converge. Widening the `sd.a` prior fixed that parameter but not the raw `b` and `gamma`, which are not separately identified. After re-centering `b` within party and measuring `gamma` relative to term 1, the identified quantities converge acceptably: max Rhat is below the traditional 1.05 cutoff and min ESS is above 400, though Rhat is above the stricter 1.01 target. Putting the centering inside the JAGS model cost about 100 times in speed (6,610 s versus 68 s for 200 iterations x 4 chains), so the correction was applied to the draws instead.
+
+# What to report
+
+- **Report** `gamma_rel[t]` (change in the party effect since term 1), within-party justice deviations `b_c[j]`, and the SDs. Do not report raw `gamma[t]` or `b[j]`.
+- **Level versus change.** Because every justice has a free baseline `b[j]`, the *level* of the party effect (for example "Republican appointees are X logits more conservative in 1990") is confounded with the average baseline gap between the parties. Only *changes* in the party effect over time are identified. Era contrasts such as "Roberts minus Burger" are fine. Era averages of raw `gamma` are not interpretable as levels.
+- **Fixing the level.** If you need the level, constrain the party-average of `b` to zero in the model. That is what the abandoned "new" model did, and a Stan version (`bernoulli_logit`, same structure) would fit it quickly.
+
+```{r}
+#| label: gamma-rel-plot
+# Trajectory of the party effect relative to term 1
+g_rel <- do.call(rbind, lapply(post_v2b, function(ch) {
+  m <- as.matrix(ch)
+  g <- m[, grep("^gamma\\[", colnames(m))]
+  g - g[, 1]
+}))
+
+gamma_tbl <- tibble(
+  term = seq_len(ncol(g_rel)),
+  mean = colMeans(g_rel),
+  lo   = apply(g_rel, 2, quantile, 0.025),
+  hi   = apply(g_rel, 2, quantile, 0.975)
+) %>% left_join(term_tbl, by = "term")
+
+ggplot(gamma_tbl, aes(term_year, mean)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.25) +
+  geom_line() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(x = "Term", y = expression(gamma[t] - gamma[1]),
+       title = "Change in the effect of appointing party, \n relative to the first term") +
+  theme_minimal()
+```
