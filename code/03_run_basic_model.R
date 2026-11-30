@@ -31,3 +31,5 @@ post_basic <- coda.samples( # draws
 gelman.diag(post_basic, multivariate = FALSE)
 effectiveSize(post_basic)
 plot(post_basic[, c("delta", "beta[1]", "beta[2]")])
+
+saveRDS(post_basic, "code/post_basic.rds")
