@@ -106,8 +106,17 @@ jus <- jus_raw %>%
          issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp,
          issueArea, issue, lawType, caseId, voteId, dateDecision, chief)
 
+# Checks ----
+# one row per justice per case
+stopifnot(!anyDuplicated(jus[c("caseId", "justice")]))
 
-#### Start terms for justices who joined before 1946 ----
+# case-level covariates must be constant within a case (and each case in one term)
+chk <- jus %>% group_by(case) %>%
+  summarise(across(c(term, issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp), n_distinct))
+stopifnot(all(chk[-1] == 1))
+
+
+# Start terms for justices who joined before 1946 ----
 start_override <- tribble(
   ~justice, ~start_term,
   78, 1937,  # HLBlack
@@ -148,9 +157,14 @@ jlook <- jus %>% distinct(just, justice) %>% arrange(just) %>%
   left_join(party_lookup, by = "justice")
 stopifnot(!anyNA(jlook$R))   # a failure means a justice is missing from party_lookup
 
-#### Term table for plotting gamma later ----
+
+t0 <- jus %>% left_join(party_lookup, by = "justice") %>%
+  filter(R > 0) %>% summarise(t0 = min(term)) %>% pull(t0)
+
+# Term table for plotting gamma later ----
 term_tbl <- jus %>% group_by(term) %>%
   summarise(term_year = first(term_year), era = first(era))
+
 
 #### Data list for runjags ----
 dat <- list(
@@ -162,7 +176,7 @@ dat <- list(
   nCase = max(jus$case),
   nJust = max(jus$just),
   nTerm = max(jus$term),
-  tenure = jus$tenure10,
+  t0 = t0,
   R = jlook$R, X = X, K = ncol(X)
 )
 
