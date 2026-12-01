@@ -7,7 +7,7 @@ jus_model <- "model {
   # Likelihood
   for (n in 1:N) {
     y[n] ~ dbern(p[n])
-    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]] + theta * tensure[n]
   }
 
   # Case effects
@@ -37,6 +37,7 @@ jus_model <- "model {
   tau.a <- pow(sd.a, -2)
   tau.b <- pow(sd.b, -2)
   tau.gamma <- pow(sd.gamma, -2)
+  theta ~ dnorm(0, 0.16)
 }
 "
 

@@ -54,7 +54,6 @@ party_lookup <- tribble(
 
 #### Collapse party codes ----
 # Collapse the 311 party codes (varParties) into a few groups
-# NEED TO CHECK AGAINST CODEBOOK (AND probably update later)
 party_grp <- function(x) {
   case_when(
     x %in% c(1, 14, 22, 23, 27) | between(x, 301, 422)       ~ "federal_gov",
@@ -66,6 +65,7 @@ party_grp <- function(x) {
     TRUE                                                     ~ "other_private"
   )
 }
+
 
 
 #### Data Cleaning ----
@@ -107,7 +107,30 @@ jus <- jus_raw %>%
          issueArea, issue, lawType, caseId, voteId, dateDecision, chief)
 
 
+#### Start terms for justices who joined before 1946 ----
+start_override <- tribble(
+  ~justice, ~start_term,
+  78, 1937,  # HLBlack
+  79, 1937,  # SFReed
+  80, 1938,  # FFrankfurter
+  81, 1938,  # WODouglas
+  82, 1939,  # FMurphy
+  84, 1941,  # RHJackson
+  85, 1942,  # WBRutledge
+  86, 1945   # HHBurton
+)
 
+# other justices, first term they appear in the data
+first_obs <- jus %>% group_by(justice) %>% summarise(first_obs = min(term_year))
+
+jus <- jus %>%
+  left_join(first_obs, by = "justice") %>%
+  left_join(start_override, by = "justice") %>%
+  mutate(start_term = coalesce(start_term, first_obs),
+         tenure = term_year - start_term, # years served
+         tenure10 = (tenure - mean(tenure)) / 10) # centered, per decade
+
+stopifnot(all(jus$tenure >= 0))
 
 
 #### Case-level design matrix X (one row per case, ordered by case index) ----
@@ -139,6 +162,7 @@ dat <- list(
   nCase = max(jus$case),
   nJust = max(jus$just),
   nTerm = max(jus$term),
+  tenure = jus$tenure10
   R = jlook$R, X = X, K = ncol(X)
 )
 
