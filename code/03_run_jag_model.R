@@ -19,7 +19,7 @@ update(jm, n.iter = burnIn) # burn-in
 
 post <- coda.samples( # draws
   jm,
-  variable.names = c("beta", "sd.a", "sd.b", "sd.gamma", "gamma", "b"),
+  variable.names = c("beta", "sd.a", "sd.b", "sd.gamma", "gamma", "b", "theta"),
   n.iter = nDraws,
   thin = thin
 )
