@@ -3,7 +3,7 @@
 
 #### Data loading ----
 
-jus_raw <- read_csv("data/raw/SCDB_justice.csv")
+jus_raw <- read_csv("../data/raw/SCDB_justice.csv")
 
 #### Dealing with Missing values ----
 # _____________DO BETTER LATER____________________
