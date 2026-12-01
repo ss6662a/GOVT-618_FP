@@ -10,7 +10,7 @@ jus_model <- "model {
     logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
   }
 
-  # Case effects (case details enter through X %*% beta)
+  # Case effects
   for (i in 1:nCase) {
     mu.a[i] <- inprod(beta[], X[i, ])
     a[i] ~ dnorm(mu.a[i], tau.a)
@@ -39,6 +39,5 @@ jus_model <- "model {
   tau.gamma <- pow(sd.gamma, -2)
 }
 "
-
 
 
