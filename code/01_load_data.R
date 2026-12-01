@@ -162,7 +162,7 @@ dat <- list(
   nCase = max(jus$case),
   nJust = max(jus$just),
   nTerm = max(jus$term),
-  tenure = jus$tenure10
+  tenure = jus$tenure10,
   R = jlook$R, X = X, K = ncol(X)
 )
 
