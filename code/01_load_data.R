@@ -116,31 +116,6 @@ chk <- jus %>% group_by(case) %>%
 stopifnot(all(chk[-1] == 1))
 
 
-# Start terms for justices who joined before 1946 ----
-start_override <- tribble(
-  ~justice, ~start_term,
-  78, 1937,  # HLBlack
-  79, 1937,  # SFReed
-  80, 1938,  # FFrankfurter
-  81, 1938,  # WODouglas
-  82, 1939,  # FMurphy
-  84, 1941,  # RHJackson
-  85, 1942,  # WBRutledge
-  86, 1945   # HHBurton
-)
-
-# other justices, first term they appear in the data
-first_obs <- jus %>% group_by(justice) %>% summarise(first_obs = min(term_year))
-
-jus <- jus %>%
-  left_join(first_obs, by = "justice") %>%
-  left_join(start_override, by = "justice") %>%
-  mutate(start_term = coalesce(start_term, first_obs),
-         tenure = term_year - start_term, # years served
-         tenure10 = (tenure - mean(tenure)) / 10) # centered, per decade
-
-stopifnot(all(jus$tenure >= 0))
-
 
 #### Case-level design matrix X (one row per case, ordered by case index) ----
 cases <- jus %>%
