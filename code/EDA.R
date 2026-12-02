@@ -16,63 +16,6 @@ jus |>
     last_term = max(term_year)
   )
 
-## Missing Data
-
-missing_summary <- jus_raw |>
-  select(direction, decisionDirection, issueArea,
-         lcDispositionDirection, certReason,
-         caseSource, lcDisagreement,
-         petitioner, respondent) |>
-  summarise(across(everything(), ~ mean(is.na(.)))) |>
-  pivot_longer(
-    everything(),
-    names_to = "variable",
-    values_to = "prop_missing"
-  ) |>
-  arrange(desc(prop_missing))
-
-missing_summary
-
-ggplot(missing_summary,
-       aes(x = prop_missing,
-           y = reorder(variable, prop_missing))) +
-  geom_col(fill = "steelblue") +
-  labs(
-    title = "Missing Values in Original Dataset",
-    x = "Percentage Missing",
-    y = NULL
-  )
-
-# Observations Excluded
-
-tibble(
-  original_votes = nrow(jus_raw),
-  retained_votes = nrow(jus),
-  excluded_votes = nrow(jus_raw) - nrow(jus),
-  pct_excluded = 100 * (1 - nrow(jus) / nrow(jus_raw))
-)
-
-# Exclusions by Issue Area
-
-drop_by_issue <- jus_raw |>
-  filter(decisionType %in% c(1, 2, 6, 7)) |>
-  group_by(issueArea) |>
-  summarise(
-    n_votes = n(),
-    prop_dropped = mean(!direction %in% c(1, 2)),
-    .groups = "drop"
-  )
-
-ggplot(drop_by_issue,
-       aes(x = prop_dropped,
-           y = reorder(factor(issueArea), prop_dropped))) +
-  geom_col(fill = "steelblue") +
-  labs(
-    title = "Uncodable Vote Directions by Issue Area",
-    x = "Percentage of Votes Excluded",
-    y = "Issue Area"
-  )
-
 ## Dependent Variable
 
 table(jus$jdir)
@@ -150,4 +93,35 @@ ggplot(jus, aes(x = issue_area, fill = factor(jdir))) +
     fill = "Vote Direction"
   ) +
   theme_minimal()
+
+## Decisions by appointing president's party
+
+votes_over_time <- jus |>
+  left_join(party_lookup, by = "justice") |>
+  mutate(party = if_else(R == 0.5, "Republican", "Democratic")) |>
+  group_by(term_year, party) |>
+  summarise(
+    prop_conservative = mean(jdir),
+    n_votes = n(),
+    .groups = "drop"
+  )
+
+ggplot(votes_over_time,
+       aes(x = term_year, y = prop_conservative,
+           color = party)) +
+  geom_hline(yintercept = 0.5, color = "black", linewidth = 0.3) +
+  geom_line(linewidth = 1) +
+  scale_color_manual(
+    values = c("Democratic" = "steelblue",
+               "Republican" = "firebrick")
+  ) +
+  scale_y_continuous(labels = scales::percent) +
+  labs(
+    title = "Conservative Voting by Appointing President's Party",
+    x = "Supreme Court Term",
+    y = "Percentage of Conservative Votes",
+    color = "Appointing President's Party"
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
 
