@@ -109,6 +109,7 @@ votes_over_time <- jus |>
 ggplot(votes_over_time,
        aes(x = term_year, y = prop_conservative,
            color = party)) +
+  geom_hline(yintercept = 0.5, color = "black", linewidth = 0.3) +
   geom_line(linewidth = 1) +
   scale_color_manual(
     values = c("Democratic" = "steelblue",
@@ -123,3 +124,4 @@ ggplot(votes_over_time,
   ) +
   theme_minimal() +
   theme(legend.position = "bottom")
+
