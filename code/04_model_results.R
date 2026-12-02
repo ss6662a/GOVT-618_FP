@@ -1,5 +1,14 @@
 
 
+
+# Convergence Diagnostics ----
+gelman.diag(post[, c("sd.a", "sd.b", "sd.gamma")], multivariate = FALSE)
+effectiveSize(post[, c("sd.a", "sd.b", "sd.gamma")])
+plot(post[, c("sd.gamma", "sd.a", "sd.b")]) # trace plots
+
+
+
+
 # gamma[t] trajectory: posterior mean and 95% interval by term
 
 draws <- as.matrix(post)

@@ -20,3 +20,4 @@ ggplot(filter(basic_tbl, term != "(Intercept)"),
   labs(x = "Log-odds of a conservative vote (posterior mean, 95% interval)",
        y = NULL,
        title = "Basic model: coefficient estimates")
+;

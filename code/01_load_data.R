@@ -5,15 +5,6 @@
 
 jus_raw <- read_csv("../data/raw/SCDB_justice.csv")
 
-#### Dealing with Missing values ----
-# _____________DO BETTER LATER____________________
-jus <- subset(jus_raw, direction %in% c(1, 2)) # gets rid of missing, NEED TO DEAL WITH BETTER later
-drop_by_issue <- jus_raw %>%
-  filter(decisionType %in% c(1, 2, 6, 7)) %>%
-  group_by(issueArea) %>%
-  summarise(n_votes = n(), pct_dropped = mean(!direction %in% c(1, 2)))
-# _________________________________________
-
 
 #### Lookup: appointing president's party (external to SCDB) ----
 # +0.5 = Republican appointer, -0.5 = Democratic appointer; keyed on codebook justice IDs (A19)
@@ -63,7 +54,6 @@ party_lookup <- tribble(
 
 #### Collapse party codes ----
 # Collapse the 311 party codes (varParties) into a few groups
-# NEED TO CHECK AGAINST CODEBOOK (AND probably update later)
 party_grp <- function(x) {
   case_when(
     x %in% c(1, 14, 22, 23, 27) | between(x, 301, 422)       ~ "federal_gov",
@@ -77,15 +67,15 @@ party_grp <- function(x) {
 }
 
 
+
 #### Data Cleaning ----
 jus <- jus_raw %>%
   arrange(voteId) %>%
   filter(decisionType %in% c(1, 2, 6, 7), # drops decrees (4), ties (5), seriatim (8)
-         direction %in% c(1, 2), # codable direction; also drops non-participants
-         !is.na(issueArea) # DO BETTER LATER _____________
+         direction %in% c(1, 2), # keeps votes with a codeable direction
          ) %>% 
   mutate(
-    jdir = as.integer(direction == 1), # outcome: 1 = conservative vote, 2 = liberal
+    jdir = as.integer(direction == 1), # outcome: 1 = conservative vote, 0 = liberal
     cdir = as.integer(decisionDirection == 1), # NOT a covariate, case direction; for diagnostics only bc highly correlated to jdir
     unanimous = as.integer(minVotes == 0),
     term_year = term,
@@ -95,7 +85,7 @@ jus <- jus_raw %>%
     era = as.character(chief),
     
     # case-level covariates
-    issue_area = factor(issueArea),
+    issue_area = factor(coalesce(as.numeric(issueArea), 99)), # 99 = unknown
     lc_dir = case_when(lcDispositionDirection == 1 ~ "con", # lower court direction
                        lcDispositionDirection == 2 ~ "lib",
                        TRUE ~ "unk"), # 3 = unspecifiable, NA = original jurisdiction
@@ -116,7 +106,14 @@ jus <- jus_raw %>%
          issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp,
          issueArea, issue, lawType, caseId, voteId, dateDecision, chief)
 
+# Checks ----
+# one row per justice per case
+stopifnot(!anyDuplicated(jus[c("caseId", "justice")]))
 
+# case-level covariates must be constant within a case (and each case in one term)
+chk <- jus %>% group_by(case) %>%
+  summarise(across(c(term, issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp), n_distinct))
+stopifnot(all(chk[-1] == 1))
 
 
 
@@ -135,9 +132,14 @@ jlook <- jus %>% distinct(just, justice) %>% arrange(just) %>%
   left_join(party_lookup, by = "justice")
 stopifnot(!anyNA(jlook$R))   # a failure means a justice is missing from party_lookup
 
-#### Term table for plotting gamma later ----
+
+t0 <- jus %>% left_join(party_lookup, by = "justice") %>%
+  filter(R > 0) %>% summarise(t0 = min(term)) %>% pull(t0)
+
+# Term table for plotting gamma later ----
 term_tbl <- jus %>% group_by(term) %>%
   summarise(term_year = first(term_year), era = first(era))
+
 
 #### Data list for runjags ----
 dat <- list(
@@ -149,6 +151,7 @@ dat <- list(
   nCase = max(jus$case),
   nJust = max(jus$just),
   nTerm = max(jus$term),
+  t0 = t0,
   R = jlook$R, X = X, K = ncol(X)
 )
 
