@@ -289,10 +289,21 @@ party_push <- rowMeans(gS_k) / 2            # party-linked shift per justice: ha
 cmp <- bind_rows(
   tibble(source = "Case (unexplained by covariates)", v = sd_case),
   tibble(source = "Individual justice (within party)", v = sd_justice),
-  tibble(source = "Party of appointing president",    v = party_push)
+  tibble(source = "Party of appointing president (all years)",    v = party_push)
 ) %>%
   group_by(source) %>%
   summarise(mean = mean(v), lo = quantile(v, 0.025), hi = quantile(v, 0.975))
+
+
+recent <- era_k == "Roberts"     # edit to match era_levels
+party_recent <- rowMeans(gS_k[, recent, drop = FALSE]) / 2
+
+cmp2 <- bind_rows(
+  cmp,
+  tibble(source = "Party (Roberts era only)", mean = mean(party_recent),
+         lo = quantile(party_recent, 0.025), hi = quantile(party_recent, 0.975))
+)
+
 
 p6b <- ggplot(cmp2, aes(mean, reorder(source, mean))) +
   geom_pointrange(aes(xmin = lo, xmax = hi),
@@ -309,3 +320,51 @@ p6b <- ggplot(cmp2, aes(mean, reorder(source, mean))) +
 p6b
 ggsave("figs/party_vs_case.png", p6b, width = 8, height = 4, dpi = 200, bg = bg_col)
 cmp2
+
+## table of main results ----
+
+era_years <- model_gap %>%
+  filter(term_year >= start_year) %>%
+  group_by(era) %>%
+  summarise(Years = paste(min(term_year), max(term_year), sep = "–"), .groups = "drop")
+
+tab <- tibble(
+  era   = era_levels,
+  gap   = colMeans(era_draws),
+  lo    = apply(era_draws, 2, quantile, 0.025),
+  hi    = apply(era_draws, 2, quantile, 0.975),
+  or    = apply(exp(era_draws), 2, median)
+) %>%
+  left_join(era_years, by = "era") %>%
+  transmute(Era = era,
+            Years,
+            `Average gap (log-odds)` = sprintf("%.2f", gap),
+            `95% interval`           = sprintf("%.2f to %.2f", lo, hi),
+            `Odds ratio (R vs. D)`   = sprintf("%.1f", or))
+
+tab
+
+
+
+library(gt)
+
+tab_gt <- gt(tab) %>%
+  tab_header(title = "Average Partisan Gap by Court Era") %>%
+  tab_options(
+    table.background.color     = bg_col,
+    heading.background.color   = bg_col,
+    column_labels.background.color = "#3d4258",
+    table.font.color           = "grey90",
+    column_labels.font.weight  = "bold",
+    table_body.hlines.color    = "#3d4258",
+    table.border.top.color     = bg_col,
+    table.border.bottom.color  = bg_col
+  ) %>%
+  cols_align("center", columns = -Era)
+
+tab_gt
+gtsave(tab_gt, "figs/era_table.png")   # needs the webshot2 package and Chrome installed
+
+
+
+
