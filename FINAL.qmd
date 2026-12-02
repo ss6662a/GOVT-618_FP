@@ -1,0 +1,594 @@
+---
+title: "Convergence Diagnostics: gamma random walk starting in 1946"
+format: typst
+execute:
+  warning: false
+  message: false
+---
+
+## Overview
+
+The data and model changed again. Changes from the previous version:
+
+Tenure and theta are gone from the data and model.
+
+New data element t0: the first term in which a Republican appointee sits on the Court. Before t0, every justice has R = -0.5, so gamma \* R is the same for all justices and gamma cannot be estimated. In this version gamma is NOT fixed at 0 before t0; it is left free (see below).
+
+Model: gamma is a random walk over ALL terms, starting in the first term (1946). Before t0 there are no Republican appointees, so the data do not inform gamma there; those terms are driven by the random-walk prior. The identified party gap exists only from t0 on, so t0 is kept in the data for the gap and gamma_rel calculations.
+
+Model (continued): b is centered, and sd.a has a half-normal prior. A non-centered version is defined for reference but is too slow in JAGS.
+
+Re-centering code now also computes the Republican-minus-Democratic appointee gap per term, which is an identified quantity.
+
+New data checks: one row per justice per case, and case-level covariates constant within a case.
+
+Timing result (non-centered version): the non-centered model ran at about 4.1 seconds per chain-iteration, versus about 0.09 for the centered v2 model. A pilot would take about 4 hours and the full run about 35 hours. So the non-centering of a and gamma is the main cost, and this document now fits a centered version of the t0 model (jus_model_t0c), which is expected to run near v2 speed. The earlier centered v2 fit already showed sd.a mixing well (Rhat 1.001) and no funnel for gamma, so non-centering was not needed. Section 4 times the centered model before any real fit.
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(rjags)
+library(runjags)
+library(coda)
+library(posterior)
+library(bayesplot)
+library(knitr)
+
+dir.create("output", showWarnings = FALSE)
+
+# Path to the raw data. Use "../data/raw/SCDB_justice.csv" if this file lives in a subfolder.
+data_path <- "data/raw/SCDB_justice.csv"
+
+RUN_TIMING   <- TRUE    # tiny timing test (seconds if fast, minutes if slow)
+RUN_PILOT    <- FALSE   # short run (needs timing to look OK first)
+RUN_FULL     <- TRUE   # full run: 1,000 adapt + 10,000 burn-in + 20,000 iterations x 3 chains
+RUN_BASELINE <- FALSE   # optional: previous model (v2) on the new data, for a before/after
+```
+
+# 1. Data
+
+```{r}
+#| label: data-load
+jus_raw <- read_csv(data_path)
+```
+
+```{r}
+#| label: party-lookup
+# +0.5 = Republican appointer, -0.5 = Democratic appointer; keyed on codebook justice IDs
+party_lookup <- tribble(
+  ~justice, ~R,
+  78, -0.5,  # HLBlack (FDR)
+  79, -0.5,  # SFReed
+  80, -0.5,  # FFrankfurter
+  81, -0.5,  # WODouglas
+  82, -0.5,  # FMurphy
+  84, -0.5,  # RHJackson
+  85, -0.5,  # WBRutledge
+  86, -0.5,  # HHBurton (Truman appointed him, though Burton was a Republican)
+  87, -0.5,  # FMVinson
+  88, -0.5,  # TCClark
+  89, -0.5,  # SMinton
+  90,  0.5,  # EWarren (Eisenhower)
+  91,  0.5,  # JHarlan2
+  92,  0.5,  # WJBrennan
+  93,  0.5,  # CEWhittaker
+  94,  0.5,  # PStewart
+  95, -0.5,  # BRWhite (Kennedy)
+  96, -0.5,  # AJGoldberg
+  97, -0.5,  # AFortas (LBJ)
+  98, -0.5,  # TMarshall
+  99,  0.5,  # WEBurger (Nixon)
+  100, 0.5,  # HABlackmun
+  101, 0.5,  # LFPowell
+  102, 0.5,  # WHRehnquist
+  103, 0.5,  # JPStevens (Ford)
+  104, 0.5,  # SDOConnor (Reagan)
+  105, 0.5,  # AScalia
+  106, 0.5,  # AMKennedy
+  107, 0.5,  # DHSouter (GHW Bush)
+  108, 0.5,  # CThomas
+  109, -0.5, # RBGinsburg (Clinton)
+  110, -0.5, # SGBreyer
+  111, 0.5,  # JGRoberts (GW Bush)
+  112, 0.5,  # SAAlito
+  113, -0.5, # SSotomayor (Obama)
+  114, -0.5, # EKagan
+  115, 0.5,  # NMGorsuch (Trump)
+  116, 0.5,  # BMKavanaugh
+  117, 0.5,  # ACBarrett
+  118, -0.5  # KBJackson (Biden)
+)
+
+party_grp <- function(x) {
+  case_when(
+    x %in% c(1, 14, 22, 23, 27) | between(x, 301, 422)       ~ "federal_gov",
+    x %in% c(2:7, 15:21, 25, 26, 28)                         ~ "state_local_gov",
+    x %in% c(100, 110, 126, 213, 215, 217)                   ~ "criminal",
+    x %in% c(101, 103, 104, 113, 114, 119, 120, 122, 128, 133, 143, 147, 148,
+             151, 158, 171, 176, 184, 185, 189, 191, 198, 205, 209, 219, 220,
+             231, 238, 245)                                  ~ "business",
+    TRUE                                                     ~ "other_private"
+  ) }
+```
+
+```{r}
+#| label: data-clean
+jus <- jus_raw %>%
+  arrange(voteId) %>%
+  filter(decisionType %in% c(1, 2, 6, 7),  # drops decrees (4), ties (5), seriatim (8)
+         direction %in% c(1, 2)) %>%       # keeps votes with a codeable direction
+  mutate(
+    jdir = as.integer(direction == 1),     # 1 = conservative vote, 0 = liberal
+    cdir = as.integer(decisionDirection == 1),  # diagnostics only
+    unanimous = as.integer(minVotes == 0),
+    term_year = term,
+    term = as.integer(term - min(term) + 1L),
+    case = as.integer(factor(caseId)),
+    just = as.integer(factor(justice)),
+    era = as.character(chief),
+    
+    issue_area = factor(coalesce(as.numeric(issueArea), 99)),  # 99 = unknown
+    lc_dir = case_when(lcDispositionDirection == 1 ~ "con",
+                       lcDispositionDirection == 2 ~ "lib",
+                       TRUE ~ "unk"),
+    cert = case_when(certReason == 1 ~ "no_cert",
+                     certReason %in% 2:6 ~ "conflict",
+                     certReason %in% 7:9 ~ "confusion",
+                     certReason %in% 10:11 ~ "important_q",
+                     TRUE ~ "none_other"),
+    src = case_when(between(caseSource, 21, 32)  ~ "fed_appeals",
+                    caseSource %in% 300:302 ~ "state_court",
+                    between(caseSource, 41, 187) ~ "fed_district",
+                    TRUE ~ "other"),
+    lc_disagree = replace_na(as.integer(lcDisagreement), 0L),
+    pet_grp  = party_grp(petitioner),
+    resp_grp = party_grp(respondent)
+  ) %>%
+  select(jdir, cdir, unanimous, case, just, justice, justiceName, term, term_year, era,
+         issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp,
+         issueArea, issue, lawType, caseId, voteId, dateDecision, chief)
+
+# Checks: one row per justice per case; case-level covariates constant within a case
+stopifnot(!anyDuplicated(jus[c("caseId", "justice")]))
+chk <- jus %>% group_by(case) %>%
+  summarise(across(c(term, issue_area, lc_dir, cert, src, lc_disagree, pet_grp, resp_grp), n_distinct))
+stopifnot(all(chk[-1] == 1))
+```
+
+```{r}
+#| label: design-matrices
+cases <- jus %>%
+  distinct(case, .keep_all = TRUE) %>%
+  arrange(case) %>%
+  mutate(across(c(lc_dir, cert, src, pet_grp, resp_grp), factor))
+
+X <- model.matrix(~ issue_area + lc_dir + cert + src + pet_grp + resp_grp + lc_disagree,
+                  data = cases)
+stopifnot(nrow(X) == max(jus$case), !anyNA(X), qr(X)$rank == ncol(X))
+
+jlook <- jus %>% distinct(just, justice) %>% arrange(just) %>%
+  left_join(party_lookup, by = "justice")
+stopifnot(!anyNA(jlook$R))
+
+# First term (renumbered) with a Republican appointee on the Court
+t0 <- jus %>% left_join(party_lookup, by = "justice") %>%
+  filter(R > 0) %>% summarise(t0 = min(term)) %>% pull(t0)
+
+term_tbl <- jus %>% group_by(term) %>%
+  summarise(term_year = first(term_year), era = first(era))
+
+dat <- list(
+  N = nrow(jus), y = jus$jdir, case = jus$case, just = jus$just, term = jus$term,
+  nCase = max(jus$case), nJust = max(jus$just), nTerm = max(jus$term),
+  t0 = t0, R = jlook$R, X = X, K = ncol(X)
+)
+```
+
+Sanity checks on the new data:
+
+```{r}
+#| label: data-sanity
+c(N = dat$N, nCase = dat$nCase, nJust = dat$nJust, nTerm = dat$nTerm, K = dat$K, t0 = dat$t0)
+
+# t0 should be the Warren-era start (about 1953); no Republican appointee votes before it
+term_tbl$term_year[term_tbl$term == t0]
+stopifnot(t0 > 1, t0 <= dat$nTerm)
+
+# Every identified term needs at least one justice from each party serving
+nJ <- dat$nJust; nT <- dat$nTerm; isR <- dat$R > 0; idx <- t0:nT
+serving <- table(factor(jus$just, 1:nJ), factor(jus$term, 1:nT)) > 0
+stopifnot(all(colSums(serving[isR,  idx, drop = FALSE]) > 0),
+          all(colSums(serving[!isR, idx, drop = FALSE]) > 0))
+
+table(party = ifelse(isR, "R appointee", "D appointee"))
+```
+
+# 2. Model
+
+Same structure as the model in the earlier file, except gamma is a random walk from term 1 (N(0, 1) prior on gamma\[1\]) instead of being held at 0 before t0.
+
+```{r}
+#| label: model-final
+jus_model_t0 <- "model {
+
+  # likelihood: y = 1 if justice n casts a conservative vote, 0 if liberal
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+
+  # case effects (non-centered)
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a.z[i] ~ dnorm(0, 1)
+    a[i] <- mu.a[i] + sd.a * a.z[i]
+  }
+
+  # justice baseline lean (centered)
+  for (j in 1:nJust) { b[j] ~ dnorm(0, tau.b) }
+
+  # gamma is a non-centered random walk over all terms, starting in term 1.
+  # Before t0 (R = -0.5 for everyone) the data do not inform gamma: prior-driven.
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) {
+    gamma.z[t] ~ dnorm(0, 1)
+    gamma[t] <- gamma[t - 1] + sd.gamma * gamma.z[t]
+  }
+
+  # priors
+  for (k in 1:K) { beta[k] ~ dnorm(0, 0.4) }
+  sd.a     ~ dnorm(0, 0.11) T(0, )
+  sd.b     ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.b <- pow(sd.b, -2)
+}"
+```
+
+## Centered version (the one to fit)
+
+Same as above, but a and gamma are in their centered form, as in v2. This is the structure that ran at about 0.09 seconds per chain-iteration.
+
+```{r}
+#| label: model-centered
+jus_model_t0c <- "model {
+
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+
+  # case effects (centered)
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a[i] ~ dnorm(mu.a[i], tau.a)
+  }
+
+  # justice baseline lean (centered)
+  for (j in 1:nJust) { b[j] ~ dnorm(0, tau.b) }
+
+  # gamma is a (centered) random walk over all terms, starting in term 1.
+  # Before t0 (R = -0.5 for everyone) the data do not inform gamma: prior-driven.
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) {
+    gamma[t] ~ dnorm(gamma[t - 1], tau.gamma)
+  }
+
+  for (k in 1:K) { beta[k] ~ dnorm(0, 0.4) }
+  sd.a     ~ dnorm(0, 0.11) T(0, )
+  sd.b     ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.a     <- pow(sd.a, -2)
+  tau.b     <- pow(sd.b, -2)
+  tau.gamma <- pow(sd.gamma, -2)
+}"
+
+model_final <- jus_model_t0c
+```
+
+Optional baseline for a before/after on the new data (the previous model, v2):
+
+```{r}
+#| label: model-baseline
+jus_model_v2 <- "model {
+  for (n in 1:N) {
+    y[n] ~ dbern(p[n])
+    logit(p[n]) <- a[case[n]] + b[just[n]] + gamma[term[n]] * R[just[n]]
+  }
+  for (i in 1:nCase) {
+    mu.a[i] <- inprod(beta[], X[i, ])
+    a[i] ~ dnorm(mu.a[i], tau.a)
+  }
+  for (j in 1:nJust) { b[j] ~ dnorm(0, tau.b) }
+  gamma[1] ~ dnorm(0, 1)
+  for (t in 2:nTerm) { gamma[t] ~ dnorm(gamma[t - 1], tau.gamma) }
+  for (k in 1:K) { beta[k] ~ dnorm(0, 0.4) }
+  sd.a     ~ dnorm(0, 0.11) T(0, )
+  sd.b     ~ dunif(0, 3)
+  sd.gamma ~ dunif(0, 1)
+  tau.a     <- pow(sd.a, -2)
+  tau.b     <- pow(sd.b, -2)
+  tau.gamma <- pow(sd.gamma, -2)
+}"
+dat_base <- dat[setdiff(names(dat), "t0")]
+```
+
+# 3. Helpers
+
+```{r}
+#| label: helpers
+nChains <- 3
+monitor <- c("beta", "sd.a", "sd.b", "sd.gamma", "gamma", "b")
+
+# Dispersed starting values for the SDs (JAGS defaults can start every chain at the same point)
+set.seed(618)
+inits <- lapply(1:nChains, function(i) list(
+  .RNG.name = "base::Wichmann-Hill",
+  .RNG.seed = 618 + i,
+  sd.a     = runif(1, 0.2, 3),
+  sd.b     = runif(1, 0.2, 1.5),
+  sd.gamma = runif(1, 0.05, 0.5)
+))
+
+# Fit with run.jags (chains in parallel), or load saved draws if the file exists
+run_fit <- function(model, data, file, adapt, burnin, sample, thin = 1) {
+  if (file.exists(file)) return(readRDS(file))
+  fit <- run.jags(model = model, monitor = monitor, data = data,
+                  n.chains = nChains, inits = inits,
+                  adapt = adapt, burnin = burnin, sample = sample, thin = thin,
+                  method = "parallel", summarise = FALSE)
+  post <- as.mcmc.list(fit)
+  saveRDS(post, file)   # raw draws, before any post-processing
+  post
+}
+
+# Drop constant columns (e.g. gamma_rel[t0] is 0 by construction) so Rhat/ESS are defined
+drop_const <- function(post) {
+  m <- do.call(rbind, lapply(post, as.matrix))
+  post[, colnames(m)[apply(m, 2, sd) > 0]]
+}
+
+# Rank-normalized Rhat and ESS for every non-constant parameter
+conv_tbl <- function(post) {
+  summarise_draws(as_draws_array(drop_const(post)), "rhat", "ess_bulk", "ess_tail")
+}
+headline <- function(tbl) {
+  c(max_rhat = max(tbl$rhat, na.rm = TRUE),
+    min_ess_bulk = min(tbl$ess_bulk, na.rm = TRUE),
+    min_ess_tail = min(tbl$ess_tail, na.rm = TRUE))
+}
+
+# Identified quantities from raw draws:
+#  b_c       justice baseline relative to their party's average
+#  gamma_rel party effect relative to t0
+#  gap       R-minus-D gap per term, averaging b over ALL justices of each party
+#  gapS      same gap, averaging b over the justices who served in that term
+# gap and gapS are unchanged by the gamma/b trade-off (gamma shifts up by c, R-justice b down
+# by 0.5c, D-justice b up by 0.5c), so they are identified levels, not just changes.
+recenter <- function(ch) {
+  m  <- as.matrix(ch)
+  b  <- m[, paste0("b[", 1:nJ, "]")]
+  g  <- m[, paste0("gamma[", idx, "]")]
+  bR <- rowMeans(b[,  isR, drop = FALSE])
+  bD <- rowMeans(b[, !isR, drop = FALSE])
+
+  gap  <- g + (bR - bD)
+  gapS <- sapply(seq_along(idx), function(k) {
+    sR <- isR  & serving[, idx[k]]
+    sD <- !isR & serving[, idx[k]]
+    g[, k] + rowMeans(b[, sR, drop = FALSE]) - rowMeans(b[, sD, drop = FALSE])
+  })
+
+  b[,  isR] <- b[,  isR] - bR
+  b[, !isR] <- b[, !isR] - bD
+  g_rel <- g - g[, 1]
+
+  colnames(b)     <- paste0("b_c[", 1:nJ, "]")
+  colnames(g_rel) <- paste0("gamma_rel[", idx, "]")
+  colnames(gap)   <- paste0("gap[", idx, "]")
+  colnames(gapS)  <- paste0("gapS[", idx, "]")
+  rest <- m[, !grepl("^(b|gamma)\\[", colnames(m)), drop = FALSE]
+  mcmc(cbind(rest, b, g_rel, gap, gapS), start = start(ch), thin = thin(ch))
+}
+```
+
+# 4. Timing test (read before fitting)
+
+Reference points (seconds per chain-iteration): v2 about 0.09; the within-party-centering model about 8; the non-centered t0 model about 4.1. For the centered t0 model, under about 0.3 is fine. Over about 1 means stop and tell me before running anything else.
+
+```{r}
+#| label: timing
+#| eval: !expr RUN_TIMING
+n_adapt_t <- 10; n_upd_t <- 10
+tm <- system.time({
+  jm_t <- jags.model(textConnection(model_final), data = dat, inits = inits,
+                     n.chains = nChains, n.adapt = n_adapt_t)
+  update(jm_t, n_upd_t)
+})
+tm
+
+sec_per_iter <- unname(tm["elapsed"]) / (nChains * (n_adapt_t + n_upd_t))
+cores <- min(nChains, parallel::detectCores())
+
+c(sec_per_chain_iter = sec_per_iter,
+  est_pilot_minutes = sec_per_iter * (500 + 1000 + 2000) * nChains / cores / 60,
+  est_full_hours    = sec_per_iter * (1000 + 10000 + 20000) * nChains / cores / 3600)
+```
+
+The estimates assume the chains run in parallel on the available cores and that per-iteration cost stays constant, so treat them as rough.
+
+# 5. Fits
+
+## Pilot
+
+```{r}
+#| label: fit-pilot
+#| eval: !expr RUN_PILOT
+post_pilot <- run_fit(model_final, dat, "output/post_rw1946_pilot.rds",
+                      adapt = 500, burnin = 1000, sample = 2000)
+```
+
+## Full run
+
+```{r}
+#| label: fit-full
+#| eval: !expr RUN_FULL
+post_full <- run_fit(model_final, dat, "output/post_rw1946_final.rds",
+                     adapt = 1000, burnin = 10000, sample = 10000, thin = 2)
+saveRDS(list(jlook = jlook, term_tbl = term_tbl, t0 = t0), "output/index_maps_t0.rds")
+```
+
+## Optional baseline: previous model on the new data
+
+```{r}
+#| label: fit-baseline
+#| eval: !expr RUN_BASELINE
+post_base <- run_fit(jus_model_v2, dat_base, "output/post_v2_newdata.rds",
+                     adapt = 500, burnin = 1000, sample = 3000)
+```
+
+```{r}
+#| label: pick-final
+# Use the full run if it exists, otherwise the pilot
+final_file <- if (file.exists("output/post_rw1946_final.rds")) "output/post_rw1946_final.rds" else "output/post_rw1946_pilot.rds"
+post <- readRDS(final_file)
+final_file
+```
+
+# 6. Raw diagnostics
+
+```{r}
+#| label: diag-raw
+tbl_raw <- conv_tbl(post)
+write.csv(as.data.frame(tbl_raw), "output/diag_t0_raw.csv", row.names = FALSE)
+headline(tbl_raw)
+
+tbl_raw %>% arrange(desc(rhat)) %>% head(10) %>% kable(digits = 3, caption = "Worst Rhat, raw")
+tbl_raw %>% arrange(ess_bulk) %>% head(10) %>% kable(digits = 1, caption = "Lowest ESS, raw")
+tbl_raw %>% filter(variable %in% c("sd.a", "sd.b", "sd.gamma")) %>%
+  kable(digits = 3, caption = "Variance parameters")
+```
+
+Gamma is no longer fixed at 0 before t0, so nothing pins the level of raw gamma and b except weak priors. Expect the gamma/b ridge to return: raw gamma and b may mix poorly again. Pre-t0 gamma is prior-driven, not estimated from data. Look at raw gamma\[1\], gamma\[t0\] and the raw b values:
+
+```{r}
+#| label: diag-raw-key
+tbl_raw %>%
+  filter(variable %in% c("gamma[1]", paste0("gamma[", t0, "]"), paste0("gamma[", nT, "]"),
+                         "b[1]", "b[17]", "b[32]")) %>%
+  kable(digits = 3, caption = "Selected raw parameters")
+```
+
+If those are poor, the ridge is back and only the identified quantities (gamma_rel, b_c, gap, gapS) should be reported. If they happen to be fine, still prefer the identified quantities.
+
+# 7. Identified quantities
+
+```{r}
+#| label: diag-identified
+post_c <- mcmc.list(lapply(post, recenter))
+saveRDS(post_c, "output/post_t0_centered.rds")
+
+tbl_c <- conv_tbl(post_c)
+write.csv(as.data.frame(tbl_c), "output/diag_t0_identified.csv", row.names = FALSE)
+headline(tbl_c)
+
+tbl_c %>% arrange(desc(rhat)) %>% head(10) %>% kable(digits = 3, caption = "Worst Rhat, identified quantities")
+tbl_c %>% arrange(ess_bulk) %>% head(10) %>% kable(digits = 1, caption = "Lowest ESS, identified quantities")
+```
+
+gamma_rel\[t0\] is zero by construction and is dropped automatically as a constant column.
+
+# 8. Plots
+
+```{r}
+#| label: plots
+p_sd <- mcmc_trace(post, pars = c("sd.a", "sd.b", "sd.gamma"))
+p_sd
+ggsave("output/trace_sd_t0.png", p_sd, width = 9, height = 4, dpi = 200)
+
+p_b_raw <- mcmc_trace(post, pars = c("b[17]", "b[32]")) + ggtitle("Raw b")
+p_b_c   <- mcmc_trace(post_c, pars = c("b_c[17]", "b_c[32]")) + ggtitle("Re-centered b_c")
+p_b_raw; p_b_c
+ggsave("output/trace_b_raw_t0.png", p_b_raw, width = 9, height = 4, dpi = 200)
+ggsave("output/trace_b_centered_t0.png", p_b_c, width = 9, height = 4, dpi = 200)
+
+mid <- t0 + floor((nT - t0) / 2)
+p_g_raw <- mcmc_trace(post, pars = paste0("gamma[", c(mid, nT), "]")) + ggtitle("Raw gamma")
+p_g_rel <- mcmc_trace(post_c, pars = paste0("gamma_rel[", c(mid, nT), "]")) + ggtitle("gamma relative to t0")
+p_g_raw; p_g_rel
+ggsave("output/trace_gamma_raw_t0.png", p_g_raw, width = 9, height = 4, dpi = 200)
+ggsave("output/trace_gamma_rel_t0.png", p_g_rel, width = 9, height = 4, dpi = 200)
+
+p_gap_tr <- mcmc_trace(post_c, pars = paste0("gapS[", c(mid, nT), "]")) + ggtitle("R-minus-D gap (serving justices)")
+p_rank <- mcmc_rank_overlay(post_c, pars = c("sd.gamma", paste0("gamma_rel[", mid, "]"),
+                                            paste0("gapS[", mid, "]"), "b_c[32]"))
+p_gap_tr; p_rank
+ggsave("output/trace_gap_t0.png", p_gap_tr, width = 9, height = 4, dpi = 200)
+ggsave("output/rank_identified_t0.png", p_rank, width = 9, height = 5, dpi = 200)
+```
+
+## The Republican-minus-Democratic gap over time
+
+```{r}
+#| label: gap-plot
+summ <- function(prefix) {
+  d <- do.call(rbind, lapply(post_c, function(ch) {
+    m <- as.matrix(ch); m[, paste0(prefix, "[", idx, "]")]
+  }))
+  tibble(term = idx, mean = colMeans(d),
+         lo = apply(d, 2, quantile, 0.025), hi = apply(d, 2, quantile, 0.975)) %>%
+    left_join(term_tbl, by = "term")
+}
+
+gap_tbl <- summ("gapS")
+
+p_gap <- ggplot(gap_tbl, aes(term_year, mean)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.25) +
+  geom_line() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(x = "Term", y = "R minus D appointee gap (log-odds of a conservative vote)",
+       title = "Gap between Republican- and Democratic-appointed justices")
+p_gap
+ggsave("output/party_gap_t0.png", p_gap, width = 9, height = 5, dpi = 200)
+
+# Change relative to t0, for comparison with the earlier "relative to the first term" plot
+rel_tbl <- summ("gamma_rel")
+p_rel <- ggplot(rel_tbl, aes(term_year, mean)) +
+  geom_ribbon(aes(ymin = lo, ymax = hi), alpha = 0.25) +
+  geom_line() +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  labs(x = "Term", y = "Change in gamma since t0 (logit scale)",
+       title = paste0("Change in the party effect, relative to the ", term_tbl$term_year[term_tbl$term == t0], " term"))
+p_rel
+ggsave("output/gamma_rel_t0.png", p_rel, width = 9, height = 5, dpi = 200)
+```
+
+# 9. Summary table
+
+```{r}
+#| label: summary-table
+rows <- list(
+  list("t0 model, raw",                headline(tbl_raw)),
+  list("t0 model, identified quantities", headline(tbl_c))
+)
+if (file.exists("output/post_v2_newdata.rds")) {
+  rows <- c(list(list("Previous model (v2), raw, new data",
+                      headline(conv_tbl(readRDS("output/post_v2_newdata.rds"))))), rows)
+}
+
+bind_rows(lapply(rows, function(r) tibble(Version = r[[1]],
+          `Max Rhat` = r[[2]]["max_rhat"], `Min ESS (bulk)` = r[[2]]["min_ess_bulk"],
+          `Min ESS (tail)` = r[[2]]["min_ess_tail"]))) %>%
+  kable(digits = c(NA, 3, 0, 0))
+```
+
+Rhat and ESS here are the rank-normalized versions from the posterior package, which are stricter than the classic Rhat used in the earlier file. Don't compare these directly to the earlier 1.64 and 1.038 figures without saying so.
+
+# 10. How to report results
+
+The gap (gap, gapS) is an identified level. It is the average difference in log-odds of a conservative vote between Republican- and Democratic-appointed justices in a term, and it does not change when gamma and the party baselines trade off. This corrects an earlier statement that only changes in the party effect could be reported. Prefer gapS (averages over justices who served that term) to gap (averages over all justices who ever served).
+
+Raw gamma\[t\] and b\[j\]: report them only if the raw diagnostics in Section 6 are good. Otherwise report gamma_rel, b_c, and the gaps.
+
+Before t0, gamma is not informed by the data (no Republican appointees serve), so those terms are random-walk prior extrapolation, not estimates. The gap, gapS, and gamma_rel are reported from t0 on, and plots start at t0.
+
+Every earlier number is stale. The 1.64 and 1.038 figures, the earlier plots, and the "relative to 1946" curve came from the old data and model. Slides and write-ups need regenerating from these results.
