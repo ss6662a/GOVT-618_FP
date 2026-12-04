@@ -6,28 +6,28 @@ burnIn = 2000
 thin = 2
 nDraws = 4000
 
-# Data ----
+# Data 
 dat_basic <- dat[c("N", "y", "case", "just", "nCase", "X", "K", "R")]
 
 load.module("glm")  
 
-# Model ----
+# Model
 jm_basic <- jags.model(
   textConnection(basic_model),
   data = dat_basic,
   n.chains = nChains
 )
 
-update(jm_basic, n.iter = burnIn) # burn-in
+update(jm_basic, n.iter = burnIn) 
 
-post_basic <- coda.samples( # draws
+post_basic <- coda.samples( 
   jm_basic,
   variable.names = c("beta", "delta"),
   n.iter = nDraws,
   thin = thin
 )
 
-  # Convergence Diagnostics ----
+  # Convergence Diagnostics 
 gelman.diag(post_basic, multivariate = FALSE)
 effectiveSize(post_basic)
 plot(post_basic[, c("delta", "beta[1]", "beta[2]")])

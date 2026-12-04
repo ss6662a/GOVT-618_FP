@@ -8,7 +8,7 @@ basic_tbl <- tibble(
   mean       = colMeans(b),
   lo         = apply(b, 2, quantile, 0.025),
   hi         = apply(b, 2, quantile, 0.975),
-  prob_pos   = colMeans(b > 0),   # P(coef > 0 | data): pushes toward conservative
+  prob_pos   = colMeans(b > 0),   
   odds_ratio = exp(colMeans(b))
 )
 print(basic_tbl, n = Inf)
@@ -20,4 +20,5 @@ ggplot(filter(basic_tbl, term != "(Intercept)"),
   labs(x = "Log-odds of a conservative vote (posterior mean, 95% interval)",
        y = NULL,
        title = "Basic model: coefficient estimates")
-;
+
+
