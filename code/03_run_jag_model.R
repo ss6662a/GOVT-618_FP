@@ -3,9 +3,9 @@
 # Params ----
 
 nChains = 3
-burnIn = 10000
+burnIn = 1000
 thin = 2
-nDraws = 20000
+nDraws = 5000
 
 # Model ----
 
@@ -27,9 +27,9 @@ post <- coda.samples( # draws
 
 # to save MCMC draws ----
 
-# Save the posterior draws
+# Save the posterior draws 
 #dir.create("output", showWarnings = FALSE)
-saveRDS(post, "output/post_prelim.rds")
+saveRDS(post, "output/post_final2.rds")
 
 # Later, in a new session
 #library(coda)                      # load coda first so the mcmc.list class is recognized
